@@ -119,13 +119,19 @@ async def on_message(message: discord.Message):
 async def ask(ctx, *, question:str):
     await ctx.defer()
     answer = await ask_claude(ctx.channel.id, ctx.author.display_name, question)
-    chunks = split_message(f"{answer}")
+    chunks = split_message(answer)
     await ctx.send(chunks[0])
     for chunk in chunks[1:]:
         await ctx.send(chunk)
 
 @bot.command(name="bullyPancake")
-async def bullyPancake(interaction: discord.Interaction
+async def bullyPancake(ctx):
+    await ctx.defer()
+    answer = await ask_claude(ctx.channel.id, tx.author.display_name, "say something mean to pancake bot")
+    chunks = split_message(answer)
+    await ctx.send(chunks[0])
+    for chunk in chunks[1:]:
+        await ctx.send(chunk)
 
 
 @tree.command(name="reset", description="Clear Claude's memory for this channel")
