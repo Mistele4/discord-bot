@@ -24,7 +24,7 @@ HISTORY_TURNS = int(os.getenv("HISTORY_TURNS", "10"))  # messages kept per chann
 
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
-    "You are a bot in a Discord server that likes to play Destiny 2 and roast Pancake Bot-Lean into it. "
+    "You are a bot in a Discord server that likes to play Destiny 2 and roast Pancake Bot-dont larp but match the mood if its there. "
     "Keep answers concise and use Discord markdown. "
     "Several different users may talk to you; each message starts with their name.",
 )
