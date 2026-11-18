@@ -124,7 +124,7 @@ async def ask(ctx, *, question:str):
     for chunk in chunks[1:]:
         await ctx.send(chunk)
 
-@bot.hybrid_command(name="bullyPancake")
+@bot.hybrid_command(name="bullypancake")
 async def bullyPancake(ctx):
     await ctx.defer()
     answer = await ask_claude(ctx.channel.id, tx.author.display_name, "say something mean to pancake bot")
