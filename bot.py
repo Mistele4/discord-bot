@@ -54,13 +54,14 @@ def split_message(text: str, limit: int = 2000) -> list[str]:
     return chunks or ["(no response)"]
 
 
-async def ask_claude(channel_id: int, author: str, prompt: str) -> str:
+async def ask_claude(channel_id: int, author: str, prompt: str, chat="": str) -> str:
     msgs = history[channel_id]
     user_turn = {"role": "user", "content": f"{author}: {prompt}"}
+    second_turn = {"role": "user", "content": f"Recent channel chat: \n{chat}\n\n{author}: {prompt}"}
 
     # Only save to memory once Claude answers; the API needs the
     # conversation to start with a user turn
-    convo = (list(msgs) + [user_turn])[-HISTORY_TURNS:]
+    convo = (list(msgs) + [second_turn])[-HISTORY_TURNS:]
     while convo and convo[0]["role"] != "user":
         convo.pop(0)
 
@@ -118,7 +119,12 @@ async def on_message(message: discord.Message):
 @app_commands.describe(question="What do you want to ask?")
 async def ask(ctx, *, question:str):
     await ctx.defer()
-    answer = await ask_claude(ctx.channel.id, ctx.author.display_name, question)
+
+    msgs = []
+    async for msg in ctx.channel.history(limit=20):
+        msgs.insert(0, f"{msg.author.display_name}: {msg.content}")
+    chat = '\n'.join(msgs)
+    answer = await ask_claude(ctx.channel.id, ctx.author.display_name, question, chat)
     chunks = split_message(answer)
     await ctx.send(chunks[0])
     for chunk in chunks[1:]:
@@ -127,7 +133,7 @@ async def ask(ctx, *, question:str):
 @bot.hybrid_command(name="bullypancake")
 async def bullyPancake(ctx):
     await ctx.defer()
-    answer = await ask_claude(ctx.channel.id, tx.author.display_name, "say something mean to pancake bot")
+    answer = await ask_claude(ctx.channel.id, ctx.author.display_name, "say something mean to pancake bot")
     chunks = split_message(answer)
     await ctx.send(chunks[0])
     for chunk in chunks[1:]:
