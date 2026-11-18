@@ -54,7 +54,7 @@ def split_message(text: str, limit: int = 2000) -> list[str]:
     return chunks or ["(no response)"]
 
 
-async def ask_claude(channel_id: int, author: str, prompt: str, chat="": str) -> str:
+async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "") -> str:
     msgs = history[channel_id]
     user_turn = {"role": "user", "content": f"{author}: {prompt}"}
     second_turn = {"role": "user", "content": f"Recent channel chat: \n{chat}\n\n{author}: {prompt}"}
