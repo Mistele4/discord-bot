@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 
 import discord
 from discord import app_commands
+from discord.ext import commands
 from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 
@@ -23,7 +24,7 @@ HISTORY_TURNS = int(os.getenv("HISTORY_TURNS", "10"))  # messages kept per chann
 
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
-    "You are a helpful, friendly assistant in a Discord server. "
+    "You are a bot in a Discord server that likes to play Destiny 2 and roast Pancake Bot-Lean into it. "
     "Keep answers concise and use Discord markdown. "
     "Several different users may talk to you; each message starts with their name.",
 )
@@ -35,8 +36,8 @@ history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_TURNS))
 
 intents = discord.Intents.default()
 intents.message_content = True  # must also be enabled in the Developer Portal
-client = discord.Client(intents=intents)
-tree = app_commands.CommandTree(client)
+bot = commands.Bot(command_prefix="c!", intents=intents)
+tree = bot.tree
 
 
 def split_message(text: str, limit: int = 2000) -> list[str]:
@@ -79,20 +80,25 @@ async def ask_claude(channel_id: int, author: str, prompt: str) -> str:
     return answer
 
 
-@client.event
+@bot.event
 async def on_ready():
     await tree.sync()
-    print(f"Logged in as {client.user} — using model {MODEL}")
+    print(f"Logged in as {bot.user} — using model {MODEL}")
 
 
-@client.event
+@bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot or client.user not in message.mentions:
+    if message.author.bot:
         return
-
+        
+    await bot.process_commands(message)
+    
+    if bot.user not in message.mentions:
+        return
+        
     prompt = (
-        message.content.replace(f"<@{client.user.id}>", "")
-        .replace(f"<@!{client.user.id}>", "")
+        message.content.replace(f"<@{bot.user.id}>", "")
+        .replace(f"<@!{bot.user.id}>", "")
         .strip()
     )
     if not prompt:
@@ -108,15 +114,18 @@ async def on_message(message: discord.Message):
         await message.channel.send(chunk)
 
 
-@tree.command(name="ask", description="Ask Claude a question")
+@bot.hybrid_command(name="ask", description="Ask Claude a question")
 @app_commands.describe(question="What do you want to ask?")
-async def ask(interaction: discord.Interaction, question: str):
-    await interaction.response.defer(thinking=True)
-    answer = await ask_claude(interaction.channel_id, interaction.user.display_name, question)
-    chunks = split_message(f"**{interaction.user.display_name}:** {question}\n\n{answer}")
-    await interaction.followup.send(chunks[0])
+async def ask(ctx, *, question:str):
+    await ctx.defer()
+    answer = await ask_claude(ctx.channel.id, ctx.author.display_name, question)
+    chunks = split_message(f"{answer}")
+    await ctx.send(chunks[0])
     for chunk in chunks[1:]:
-        await interaction.followup.send(chunk)
+        await ctx.send(chunk)
+
+@bot.command(name="bullyPancake")
+async def bullyPancake(interaction: discord.Interaction
 
 
 @tree.command(name="reset", description="Clear Claude's memory for this channel")
@@ -126,4 +135,4 @@ async def reset(interaction: discord.Interaction):
 
 
 if __name__ == "__main__":
-    client.run(DISCORD_TOKEN)
+    bot.run(DISCORD_TOKEN)
