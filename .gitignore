@@ -1,0 +1,6 @@
+# Never upload your keys
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
