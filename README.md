@@ -44,4 +44,4 @@ The bot only runs while `python bot.py` is running. For always-on hosting, use a
 
 ## Cost tips
 - `claude-haiku-5-5` is the cheapest model; change `CLAUDE_MODEL` in `.env`.
-- Lower `MAX_TOKENS` / `HISTORY_TURNS` to spend less per message.
+- Lower `MAX_TOKENS` / `CHAT_CONTEXT` (messages of chat the bot reads, default 20) to spend less per message.

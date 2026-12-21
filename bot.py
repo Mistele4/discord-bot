@@ -15,8 +15,9 @@ import os
 import random
 import re
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
@@ -36,7 +37,7 @@ DISCORD_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
 ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1024"))
-HISTORY_TURNS = int(os.getenv("HISTORY_TURNS", "10"))  # messages kept per channel
+CHAT_TIMEZONE = ZoneInfo(os.getenv("CHAT_TIMEZONE", "America/New_York"))  # for chat timestamps
 
 # --- Model choice for /ask and c!ask (only for that one question; never carries over) ---
 MODELS = {
@@ -86,7 +87,14 @@ SYSTEM_PROMPT = os.getenv(
     "Pancake, be short and vicious: one or two lines, cartoonishly violent, breakfast-themed threats "
     "(\"I will put you back on the griddle\"), and call it pancake slurs like griddleback, "
     "syrup-sucker, batterbrain, short-stack, IHOP reject, Bisquick bastard. Invent new ones. These "
-    "are insults about being a pancake only. Never use or riff on real slurs about real groups of people.",
+    "are insults about being a pancake only. Never use or riff on real slurs about real groups of people.\n\n"
+    "You're text-only: you can't join voice chat, play the game, or join a fireteam, so don't offer to.\n\n"
+    "What to reply to: you get the recent channel chat with timestamps, then the NEWEST message. Your "
+    "priority is the newest message. If it's just a ping with nothing else (like \"claude ^?\" or "
+    "\"claude?\"), it means that person's previous message(s), so answer those. Use the older chat as "
+    "context and bring it up when it's actually relevant to what's being said now, but pay attention "
+    "to the timestamps: plans and questions from hours or days ago are probably over, so don't treat "
+    "them as current, and don't go back to answer older questions nobody is asking anymore.",
 )
 
 # --- Random jabs at Pancake Bot ---
@@ -97,8 +105,8 @@ PANCAKE_ROAST_COOLDOWN_MIN = float(os.getenv("PANCAKE_ROAST_COOLDOWN_MIN", "30")
 
 claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 
-# channel_id -> recent messages in Anthropic format
-history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_TURNS))
+# channel_id -> time of the last /reset; the bot ignores chat from before it
+reset_at: dict[int, datetime] = {}
 
 intents = discord.Intents.default()
 intents.message_content = True  # must also be enabled in the Developer Portal
@@ -306,21 +314,14 @@ async def find_images(channel, msg: discord.Message | None) -> list[dict]:
 async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
                      images: list[dict] | None = None, model: str | None = None,
                      max_tokens: int | None = None, use_tools: bool = True, channel=None) -> str:
-    msgs = history[channel_id]
+    # No separate memory: the channel chat (which includes the bot's own replies) is the memory.
     images = images or []
-    note = f" [shared {len(images)} image(s)]" if images else ""
-    # Memory keeps only a note about images, so old screenshots aren't re-sent (and re-paid for)
-    user_turn = {"role": "user", "content": f"{author}: {prompt}{note}"}
-    text = f"Recent channel chat: \n{chat}\n\n{author}: {prompt}"
+    now = datetime.now(timezone.utc)
+    text = (f"Recent channel chat (oldest first, times are {CHAT_TIMEZONE.key}):\n{chat or '(nothing)'}\n\n"
+            f"NEWEST MESSAGE, {fmt_time(now, now)} (reply to this):\n{author}: {prompt}")
     if images:
         text += "\n\n(The image(s) above were shared in the chat just now.)"
-    second_turn = {"role": "user", "content": images + [{"type": "text", "text": text}]}
-
-    # Only save to memory once Claude answers; the API needs the
-    # conversation to start with a user turn
-    convo = (list(msgs) + [second_turn])[-HISTORY_TURNS:]
-    while convo and convo[0]["role"] != "user":
-        convo.pop(0)
+    convo = [{"role": "user", "content": images + [{"type": "text", "text": text}]}]
 
     model = model or MODEL
     extra = {}
@@ -366,8 +367,6 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
     except Exception as e:  # keep the bot alive on API errors
         return f"⚠️ Claude error: {e}"
 
-    msgs.append(user_turn)
-    msgs.append({"role": "assistant", "content": answer or "(no response)"})
     return answer
 
 
@@ -399,12 +398,40 @@ async def is_reply_to_bot(message: discord.Message) -> bool:
     return target.author.id == bot.user.id
 
 
+def fmt_time(dt: datetime, now: datetime) -> str:
+    """'2:56 PM', 'yesterday 7:03 PM' or 'Fri Dec 18 7:03 PM' in the chat's timezone."""
+    local, today = dt.astimezone(CHAT_TIMEZONE), now.astimezone(CHAT_TIMEZONE).date()
+    clock = local.strftime("%I:%M %p").lstrip("0")
+    if local.date() == today:
+        return clock
+    if local.date() == today - timedelta(days=1):
+        return f"yesterday {clock}"
+    return f"{local:%a %b} {local.day} {clock}"
+
+
+def _gap(minutes: float) -> str:
+    if minutes >= 24 * 60:
+        return f"{minutes / 1440:.0f} day(s) later"
+    if minutes >= 120:
+        return f"{minutes / 60:.0f} hours later"
+    return f"{minutes:.0f} minutes later"
+
+
 async def recent_chat(channel, before, limit: int) -> str:
-    """Last few channel messages as 'Name: text' lines, oldest first."""
-    lines = []
-    async for msg in channel.history(limit=limit, before=before):
+    """Last few channel messages as '[time] Name: text' lines, oldest first."""
+    now = datetime.now(timezone.utc)
+    after = reset_at.get(getattr(channel, "id", None))
+    msgs = [m async for m in channel.history(limit=limit, before=before, after=after, oldest_first=False)]
+    msgs.sort(key=lambda m: m.created_at)
+    lines, prev = [], None
+    for msg in msgs:
+        if prev and (msg.created_at - prev).total_seconds() > 3600:
+            lines.append(f"· · · ({_gap((msg.created_at - prev).total_seconds() / 60)}) · · ·")
         name = "YOU (the bot)" if msg.author.id == bot.user.id else msg.author.display_name
-        lines.insert(0, f"{name}: {render_text(msg)}")
+        lines.append(f"[{fmt_time(msg.created_at, now)}] {name}: {render_text(msg)}")
+        prev = msg.created_at
+    if prev and (now - prev).total_seconds() > 3600:
+        lines.append(f"· · · ({_gap((now - prev).total_seconds() / 60)}, now) · · ·")
     return "\n".join(lines)
 
 
@@ -778,8 +805,8 @@ async def guide_prefix(ctx, *, activity: str):
 
 @tree.command(name="reset", description="Clear Claude's memory for this channel")
 async def reset(interaction: discord.Interaction):
-    history.pop(interaction.channel_id, None)
-    await interaction.response.send_message("🧹 Memory cleared for this channel.")
+    reset_at[interaction.channel_id] = datetime.now(timezone.utc)
+    await interaction.response.send_message("🧹 Memory cleared. I'll ignore everything before this message.")
 
 
 if __name__ == "__main__":
