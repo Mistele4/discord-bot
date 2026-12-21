@@ -41,6 +41,13 @@ MODELS = {
 OPUS_DAILY_CAP = int(os.getenv("OPUS_DAILY_CAP", "50"))  # Opus asks per day (UTC), whole server
 OPUS_MAX_TOKENS = int(os.getenv("OPUS_MAX_TOKENS", "4096"))  # Opus gets room for longer answers
 
+# --- /usage: estimated cost, USD per million tokens (input, output). Update if prices change. ---
+PRICES = {
+    "haiku": (float(os.getenv("HAIKU_PRICE_IN", "0.10")), float(os.getenv("HAIKU_PRICE_OUT", "0.50"))),
+    "sonnet": (float(os.getenv("SONNET_PRICE_IN", "2")), float(os.getenv("SONNET_PRICE_OUT", "10"))),
+    "opus": (float(os.getenv("OPUS_PRICE_IN", "4")), float(os.getenv("OPUS_PRICE_OUT", "20"))),
+}
+
 # --- Auto-reply (no c! or /ask needed) ---
 # Names people use for the bot in chat, comma-separated
 TRIGGER_NAMES = [n.strip().lower() for n in os.getenv("TRIGGER_NAMES", "claude").split(",") if n.strip()]
@@ -103,6 +110,77 @@ def split_message(text: str, limit: int = 2000) -> list[str]:
     if text:
         chunks.append(text)
     return chunks or ["(no response)"]
+
+
+# ---------- Usage tracking (in memory: resets when Heroku restarts the bot) ----------
+
+STARTED_AT = datetime.now(timezone.utc)
+
+
+def _new_bucket():
+    return defaultdict(lambda: {"calls": 0, "checks": 0, "in": 0, "out": 0})
+
+
+usage = {"day": STARTED_AT.date(), "today": _new_bucket(), "total": _new_bucket()}
+
+
+def model_family(model: str) -> str:
+    for fam in PRICES:
+        if fam in model:
+            return fam
+    return model
+
+
+def record_usage(model: str, resp, check: bool = False) -> None:
+    u = getattr(resp, "usage", None)
+    if u is None:
+        return
+    today = datetime.now(timezone.utc).date()
+    if usage["day"] != today:
+        usage.update(day=today, today=_new_bucket())
+    tokens_in = (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0) \
+        + (getattr(u, "cache_creation_input_tokens", 0) or 0)
+    fam = model_family(model)
+    for bucket in (usage["today"], usage["total"]):
+        row = bucket[fam]
+        row["checks" if check else "calls"] += 1
+        row["in"] += tokens_in
+        row["out"] += u.output_tokens or 0
+
+
+def cost_of(fam: str, row: dict) -> float | None:
+    if fam not in PRICES:
+        return None
+    p_in, p_out = PRICES[fam]
+    return row["in"] / 1e6 * p_in + row["out"] / 1e6 * p_out
+
+
+def usage_report() -> str:
+    today = datetime.now(timezone.utc).date()
+    if usage["day"] != today:
+        usage.update(day=today, today=_new_bucket())
+
+    def total(bucket):
+        return sum(c for f, r in bucket.items() if (c := cost_of(f, r)) is not None)
+
+    def k(n):
+        return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+    lines = [f"**Usage today** (resets at midnight UTC) — est. **${total(usage['today']):.3f}**"]
+    if not usage["today"]:
+        lines.append("Nothing yet today.")
+    for fam, r in sorted(usage["today"].items()):
+        c = cost_of(fam, r)
+        what = [f"{r['calls']} repl{'y' if r['calls'] == 1 else 'ies'}"] + ([f"{r['checks']} address check{'' if r['checks'] == 1 else 's'}"] if r["checks"] else [])
+        lines.append(f"• **{fam.title()}**: {', '.join(what)} · {k(r['in'])} in / {k(r['out'])} out · "
+                     + (f"${c:.3f}" if c is not None else "price unknown"))
+    checks_left = DAILY_CHECK_CAP - (check_count["n"] if check_count["day"] == today else 0)
+    opus_left = OPUS_DAILY_CAP - (opus_count["n"] if opus_count["day"] == today else 0)
+    lines.append(f"Opus asks left today: {opus_left}/{OPUS_DAILY_CAP} · Address checks left: "
+                 f"{checks_left}/{DAILY_CHECK_CAP}")
+    lines.append(f"Since bot restart (<t:{int(STARTED_AT.timestamp())}:R>): est. ${total(usage['total']):.3f}")
+    lines.append("-# Estimates from token counts. Real balance: platform.claude.com → Billing")
+    return "\n".join(lines)
 
 
 # ---------- Turning Discord messages into something Claude can read ----------
@@ -241,7 +319,8 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
             system=SYSTEM_PROMPT,
             messages=convo,
         )
-        answer = "".join(b.text for b in resp.content if b.type == "text").strip()
+        record_usage(model or MODEL, resp)
+        answer ="".join(b.text for b in resp.content if b.type == "text").strip()
     except Exception as e:  # keep the bot alive on API errors
         return f"⚠️ Claude error: {e}"
 
@@ -321,6 +400,7 @@ async def looks_addressed(message: discord.Message) -> bool:
             system=system,
             messages=[{"role": "user", "content": user}],
         )
+        record_usage(CHECK_MODEL, resp, check=True)
         verdict = "".join(b.text for b in resp.content if b.type == "text").strip().upper()
     except Exception as e:
         print(f"Address check failed: {e}")
@@ -504,6 +584,11 @@ async def bullyPancake(ctx):
     await ctx.send(chunks[0])
     for chunk in chunks[1:]:
         await ctx.send(chunk)
+
+
+@bot.hybrid_command(name="usage", description="Estimated API usage and cost today")
+async def usage_cmd(ctx):
+    await ctx.send(usage_report())
 
 
 @tree.command(name="reset", description="Clear Claude's memory for this channel")

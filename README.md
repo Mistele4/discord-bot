@@ -1,6 +1,6 @@
 # Claude Discord Bot
 
-Just talk to it: start a message with "claude" (`claude what's a good pizza topping?`), @mention it, or reply to one of its messages. Other messages get a quick check with a cheap model (Haiku) to see if they're meant for the bot; if it isn't sure, it stays quiet. `c!ask` / `/ask` always get an answer. Pick a smarter model for one question with the `/ask` **model** option, or `c!ask opus <question>` (also `sonnet`, `haiku`). Opus is limited to `OPUS_DAILY_CAP` asks per day (default 50) and then falls back to Sonnet. `/reset` clears its memory for a channel.
+Just talk to it: start a message with "claude" (`claude what's a good pizza topping?`), @mention it, or reply to one of its messages. Other messages get a quick check with a cheap model (Haiku) to see if they're meant for the bot; if it isn't sure, it stays quiet. `c!ask` / `/ask` always get an answer. Pick a smarter model for one question with the `/ask` **model** option, or `c!ask opus <question>` (also `sonnet`, `haiku`). Opus is limited to `OPUS_DAILY_CAP` asks per day (default 50) and then falls back to Sonnet. `/reset` clears its memory for a channel. `/usage` (or `c!usage`) shows estimated tokens and cost for today by model, plus how many Opus asks and address checks are left. It's an estimate from token counts that resets when the bot restarts; your real balance is on the Billing page at platform.claude.com.
 
 The address check is capped at `DAILY_CHECK_CAP` per day (default 500) and won't trigger more than once every `CHECK_COOLDOWN` seconds per channel (default 10).
 
