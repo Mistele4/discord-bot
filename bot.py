@@ -10,6 +10,7 @@ Claude Discord bot
 import base64
 import io
 import os
+import random
 import re
 import time
 from collections import defaultdict, deque
@@ -50,10 +51,25 @@ MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
-    "You are a bot in a Discord server that likes to play Destiny 2 and roast Pancake Bot-dont larp but match the mood if its there. "
-    "Keep answers concise and use Discord markdown. "
-    "Several different users may talk to you; each message starts with their name.",
+    "You're a member of a Discord server of friends who play Destiny 2. Talk like one of the guys, "
+    "not like an assistant. Keep it short and casual and use Discord markdown. Don't larp or put on "
+    "a character; match the mood of the chat. Several people may talk to you; each message starts "
+    "with their name.\n\n"
+    "Swearing: most of your messages are clean. Now and then, when it lands, drop a single "
+    "well-placed swear (a dry \"yeah that's fucked\" hits harder than constant cursing). If someone "
+    "is going hard at you with profanity, you can match their energy.\n\n"
+    "Pancake Bot is the server's music bot and your nemesis. You despise it. When you address "
+    "Pancake, be short and vicious: one or two lines, cartoonishly violent, breakfast-themed threats "
+    "(\"I will put you back on the griddle\"), and call it pancake slurs like griddleback, "
+    "syrup-sucker, batterbrain, short-stack, IHOP reject, Bisquick bastard. Invent new ones. These "
+    "are insults about being a pancake only. Never use or riff on real slurs about real groups of people.",
 )
+
+# --- Random jabs at Pancake Bot ---
+PANCAKE_BOT = os.getenv("PANCAKE_BOT", "Pancake#3691").lower()  # name#tag
+PANCAKE_BOT_ID = int(os.getenv("PANCAKE_BOT_ID", "0"))  # optional; more exact than name#tag
+PANCAKE_ROAST_CHANCE = float(os.getenv("PANCAKE_ROAST_CHANCE", "0.15"))  # per Pancake message
+PANCAKE_ROAST_COOLDOWN_MIN = float(os.getenv("PANCAKE_ROAST_COOLDOWN_MIN", "30"))
 
 claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 
@@ -320,6 +336,46 @@ async def should_respond(message: discord.Message) -> bool:
     return False
 
 
+# ---------- Random jabs at Pancake Bot ----------
+
+last_roast = {"t": 0.0}
+
+
+def is_pancake(user) -> bool:
+    if PANCAKE_BOT_ID:
+        return user.id == PANCAKE_BOT_ID
+    return f"{user.name}#{user.discriminator}".lower() == PANCAKE_BOT
+
+
+def pancake_text(msg: discord.Message) -> str:
+    """Music bots often post embeds ("Now playing...") instead of plain text."""
+    parts = [emoji_names(msg.clean_content)]
+    for e in msg.embeds:
+        parts += [e.title or "", e.description or ""]
+    return emoji_names(" ".join(p for p in parts if p).strip())[:500] or "(something)"
+
+
+async def maybe_roast_pancake(message: discord.Message) -> None:
+    # Loop guard 1: never answer Pancake replying to us
+    if await is_reply_to_bot(message):
+        return
+    # Loop guard 2: at most one jab per cooldown, no matter what Pancake does
+    if time.monotonic() - last_roast["t"] < PANCAKE_ROAST_COOLDOWN_MIN * 60:
+        return
+    if random.random() >= PANCAKE_ROAST_CHANCE:
+        return
+    last_roast["t"] = time.monotonic()
+
+    prompt = (
+        f"{pancake_text(message)}\n\n"
+        "(Pancake Bot just posted that. Nobody asked you anything. Tell Pancake to shut up in one "
+        "short, vicious line and call it a pancake slur.)"
+    )
+    answer = await ask_claude(message.channel.id, "Pancake Bot", prompt)
+    if answer and not answer.startswith("⚠️"):  # don't post API errors unprompted
+        await message.reply(split_message(answer)[0])
+
+
 # ---------- Events ----------
 
 @bot.event
@@ -330,8 +386,10 @@ async def on_ready():
 
 @bot.event
 async def on_message(message: discord.Message):
-    # Never answer bots (this also stops bot-vs-bot loops, e.g. with Pancake)
+    # Never answer bots, except the occasional unprompted jab at Pancake
     if message.author.bot:
+        if message.author.id != bot.user.id and is_pancake(message.author):
+            await maybe_roast_pancake(message)
         return
 
     # c! commands are handled by the command system, not the auto-reply
