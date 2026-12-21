@@ -145,9 +145,14 @@ def _pick_featured(groups: dict) -> tuple[list[str], str]:
     flagged = [n for n, g in groups.items() if g["flagged"]]
     if flagged:
         return sorted(flagged), "marked featured by Bungie"
+    # Older format: featured ones have all their challenges, the rest have one
     counts = {n: len(g["challenges"]) for n, g in groups.items()}
     if counts and max(counts.values()) >= 2 and max(counts.values()) > min(counts.values()):
         return sorted(n for n, c in counts.items() if c >= 2), "has all challenges active"
+    # Current game: only the featured ones carry a challenge objective ("Weekly Raid Challenge")
+    with_challenge = [n for n, g in groups.items() if g["challenges"]]
+    if with_challenge and len(with_challenge) < len(groups):
+        return sorted(with_challenge), "only these have the weekly challenge"
     # Rotating milestones usually end at reset; permanent ones have no end date
     ending = [n for n, g in groups.items() if g["ends"]]
     if ending and len(ending) < len(groups):
@@ -190,7 +195,23 @@ async def _fetch_weekly() -> dict:
     for res in await asyncio.gather(*(one(m) for m in milestones.values()), return_exceptions=True):
         if not isinstance(res, Exception):
             raw.extend(res)
+    return summarize_weekly(raw)
 
+
+# Modifiers that are just filler, not a raid challenge
+_NOT_CHALLENGES = ("boost", "foes", "modifiers", "overcharged", "surge", "champion", "shield", "match game",
+                   "locked loadout", "extinguish", "featured", "pinnacle")
+
+
+def _active_challenge(modifiers: list[str]) -> str | None:
+    """Bungie lists raid challenges as modifiers; the first real one is this week's (matches Charlemagne)."""
+    for m in modifiers:
+        if not any(word in m.lower() for word in _NOT_CHALLENGES):
+            return m
+    return None
+
+
+def summarize_weekly(raw: list[dict]) -> dict:
     def group(mode_test):
         groups = {}
         for r in raw:
@@ -222,7 +243,7 @@ async def _fetch_weekly() -> dict:
         "raids": raids,
         "dungeons": dungeons,
         "nightfall": [{"name": n, "modifiers": g["modifiers"]} for n, g in nightfalls.items()],
-        "raid_challenges": {n: g["challenges"] for n, g in raids.items() if g["challenges"]},
+        "raid_challenges": {n: c for n, g in raids.items() if (c := _active_challenge(g["modifiers"]))},
         "resets": next_reset(weekly=True).isoformat(),
         "raw": raw,
     }
@@ -466,7 +487,7 @@ def format_weekly(result: dict) -> str:
         lines.append(missing)
     if d["raid_challenges"]:
         lines.append("**Raid Challenges**")
-        lines.append(" | ".join(f"{c}" for chs in d["raid_challenges"].values() for c in chs))
+        lines.append(" | ".join(d["raid_challenges"].values()))
     lines.append(f"-# Resets {_ts(d['resets'])}" + _stale_note(result))
     return "\n".join(lines)
 
