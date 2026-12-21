@@ -773,8 +773,17 @@ async def d2_xur(interaction: discord.Interaction):
 
 
 @d2.command(name="weekly", description="This week's featured raids, dungeons and Nightfall")
-async def d2_weekly(interaction: discord.Interaction):
+@app_commands.describe(debug="Also attach the raw data Bungie sent (for troubleshooting)")
+async def d2_weekly(interaction: discord.Interaction, debug: bool = False):
     await _d2_reply(interaction, destiny.weekly, destiny.format_weekly)
+    if debug and destiny.enabled():
+        try:
+            data = (await destiny.weekly())["data"]
+            raw = json.dumps(data["raw"], indent=1, ensure_ascii=False, default=str).encode()
+            await interaction.followup.send("Raw milestone data from Bungie:",
+                                            file=discord.File(io.BytesIO(raw), filename="weekly-raw.json"))
+        except Exception as e:
+            await interaction.followup.send(f"Couldn't build the debug file: {e}")
 
 
 tree.add_command(d2)

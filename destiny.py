@@ -133,58 +133,98 @@ async def cached(name: str, fetch, weekly: bool) -> dict:
 
 # ---------- Weekly rotations ----------
 
+def _base_name(name: str) -> tuple[str, str]:
+    """'Vow of the Disciple: Master' -> ('Vow of the Disciple', 'Master')"""
+    base, _, variant = name.partition(": ")
+    return base.strip(), variant.strip()
+
+
+def _pick_featured(groups: dict) -> tuple[list[str], str]:
+    """Featured raids/dungeons have all their challenges active; the rest have one.
+    -> (featured names, how we decided)"""
+    flagged = [n for n, g in groups.items() if g["flagged"]]
+    if flagged:
+        return sorted(flagged), "marked featured by Bungie"
+    counts = {n: len(g["challenges"]) for n, g in groups.items()}
+    if counts and max(counts.values()) >= 2 and max(counts.values()) > min(counts.values()):
+        return sorted(n for n, c in counts.items() if c >= 2), "has all challenges active"
+    # Rotating milestones usually end at reset; permanent ones have no end date
+    ending = [n for n, g in groups.items() if g["ends"]]
+    if ending and len(ending) < len(groups):
+        return sorted(ending), "milestone ends this reset"
+    return [], "couldn't tell"
+
+
 async def _fetch_weekly() -> dict:
     milestones = await get("/Destiny2/Milestones/") or {}
-    raids, dungeons, nightfalls, other = [], [], [], []
+    raw = []  # everything we saw, for /d2 weekly debug
 
     async def one(m):
         mdef = await definition("DestinyMilestoneDefinition", m["milestoneHash"])
-        mname = name_of(mdef, "")
-        acts = []
+        rows = []
         for a in m.get("activities") or []:
             adef = await definition("DestinyActivityDefinition", a["activityHash"])
-            mods = []
-            for h in (a.get("modifierHashes") or [])[:8]:
-                mods.append(name_of(await definition("DestinyActivityModifierDefinition", h), ""))
-            acts.append({
-                "name": name_of(adef, ""),
-                "mode": adef.get("directActivityModeType"),
-                "modes": adef.get("activityModeTypes") or [],
+            mods = [name_of(await definition("DestinyActivityModifierDefinition", h), "")
+                    for h in (a.get("modifierHashes") or [])[:12]]
+            challenges = []
+            for h in a.get("challengeObjectiveHashes") or []:
+                o = await definition("DestinyObjectiveDefinition", h)
+                challenges.append(name_of(o, "") or o.get("progressDescription") or str(h))
+            rows.append({
+                "milestone": name_of(mdef, ""),
+                "milestone_hash": m["milestoneHash"],
+                "start": m.get("startDate"),
+                "end": m.get("endDate"),
+                "order": m.get("order"),
+                "activity": name_of(adef, ""),
+                "activity_hash": a["activityHash"],
+                "modes": sorted({adef.get("directActivityModeType"), *(adef.get("activityModeTypes") or [])} - {None}),
+                "challenges": challenges,
                 "modifiers": [x for x in mods if x],
             })
-        return mname, acts, m.get("endDate")
+        if not rows:
+            rows.append({"milestone": name_of(mdef, ""), "milestone_hash": m["milestoneHash"],
+                         "activity": "", "modes": [], "challenges": [], "modifiers": []})
+        return rows
 
-    results = await asyncio.gather(*(one(m) for m in milestones.values()), return_exceptions=True)
-    for res in results:
-        if isinstance(res, Exception):
-            continue
-        mname, acts, end = res
-        for a in acts:
-            modes = {a["mode"], *a["modes"]}
-            item = {"name": a["name"] or mname, "milestone": mname, "modifiers": a["modifiers"]}
-            if MODE_RAID in modes:
-                raids.append(item)
-            elif MODE_DUNGEON in modes:
-                dungeons.append(item)
-            elif modes & MODE_NIGHTFALL:
-                nightfalls.append(item)
-        if mname and not acts:
-            other.append(mname)
+    for res in await asyncio.gather(*(one(m) for m in milestones.values()), return_exceptions=True):
+        if not isinstance(res, Exception):
+            raw.extend(res)
 
-    def dedupe(items):
-        seen, out = set(), []
-        for i in items:
-            if i["name"] and i["name"] not in seen:
-                seen.add(i["name"])
-                out.append(i)
-        return out
+    def group(mode_test):
+        groups = {}
+        for r in raw:
+            if not r["activity"] or not mode_test(set(r["modes"])):
+                continue
+            base, variant = _base_name(r["activity"])
+            g = groups.setdefault(base, {"variants": [], "challenges": [], "modifiers": [], "flagged": False,
+                                         "ends": False})
+            g["ends"] = g["ends"] or bool(r.get("end"))
+            if variant and variant not in g["variants"]:
+                g["variants"].append(variant)
+            g["challenges"] += [c for c in r["challenges"] if c not in g["challenges"]]
+            g["modifiers"] += [x for x in r["modifiers"] if x not in g["modifiers"]]
+            if any("featured" in x.lower() for x in r["modifiers"]):
+                g["flagged"] = True
+        return groups
+
+    raids = group(lambda m: MODE_RAID in m)
+    dungeons = group(lambda m: MODE_DUNGEON in m)
+    nightfalls = group(lambda m: bool(m & MODE_NIGHTFALL))
+    featured_raids, raid_how = _pick_featured(raids)
+    featured_dungeons, dungeon_how = _pick_featured(dungeons)
 
     return {
-        "raids": dedupe(raids),
-        "dungeons": dedupe(dungeons),
-        "nightfalls": dedupe(nightfalls),
-        "other_milestones": sorted(set(other))[:15],
+        "featured_raids": featured_raids,
+        "featured_raids_how": raid_how,
+        "featured_dungeons": featured_dungeons,
+        "featured_dungeons_how": dungeon_how,
+        "raids": raids,
+        "dungeons": dungeons,
+        "nightfall": [{"name": n, "modifiers": g["modifiers"]} for n, g in nightfalls.items()],
+        "raid_challenges": {n: g["challenges"] for n, g in raids.items() if g["challenges"]},
         "resets": next_reset(weekly=True).isoformat(),
+        "raw": raw,
     }
 
 
@@ -334,8 +374,9 @@ async def weapon_perks(weapon: str) -> dict:
 TOOLS = [
     {"name": "get_weekly_rotations",
      "description": "This week's Destiny 2 rotations from Bungie: featured raids and dungeons, Nightfall "
-                    "(with modifiers) and other weekly milestones. Use for any question about what's "
-                    "featured/rotating this week.",
+                    "(with modifiers) and active raid challenges. 'raids'/'dungeons' list everything Bungie "
+                    "reports; only featured_raids/featured_dungeons are this week's featured rotation. Use for "
+                    "any question about what's featured/rotating this week.",
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "get_xur",
      "description": "Whether Xûr is in Destiny 2 right now, where he is, and what exotics/gear he sells.",
@@ -356,7 +397,7 @@ TOOLS = [
 
 
 def _with_age(result: dict) -> dict:
-    out = dict(result["data"])
+    out = {k: v for k, v in result["data"].items() if k != "raw"}
     out["data_as_of"] = result["fetched"].isoformat()
     if result["stale"]:
         out["warning"] = "Bungie's API is erroring right now; this is the last data we got."
@@ -394,21 +435,38 @@ def _ts(iso: str | None, style: str = "R") -> str:
 
 def format_weekly(result: dict) -> str:
     d = result["data"]
-    lines = ["## This week in Destiny 2"]
+    missing = "*Bungie isn't reporting this right now*"
+    lines = ["## Weekly Rotations"]
 
-    def section(title, items, mods=False):
-        if not items:
-            return
+    def names(featured, groups):
+        out = []
+        for n in featured:
+            v = [x for x in groups.get(n, {}).get("variants", []) if x.lower() != "standard"]
+            out.append(f"• **{n}**" + (f" (also {', '.join(v)})" if v else ""))
+        return out
+
+    def section(title, featured, groups):
         lines.append(f"**{title}**")
-        for i in items:
-            extra = f" — {', '.join(i['modifiers'][:5])}" if mods and i["modifiers"] else ""
-            lines.append(f"• {i['name']}{extra}")
+        if featured:
+            lines.extend(names(featured, groups))
+        elif groups:  # Bungie listed them but nothing says which are featured
+            lines.append(" | ".join(sorted(groups)))
+            lines.append("-# Bungie's data didn't say which of these are featured this week")
+        else:
+            lines.append(missing)
 
-    section("Raids", d["raids"])
-    section("Dungeons", d["dungeons"])
-    section("Nightfall", d["nightfalls"], mods=True)
-    if not (d["raids"] or d["dungeons"] or d["nightfalls"]):
-        lines.append("Bungie didn't list any featured raids, dungeons or Nightfall this week.")
+    section("Featured Raids", d["featured_raids"], d["raids"])
+    section("Featured Dungeon", d["featured_dungeons"], d["dungeons"])
+    lines.append("**Nightfall**")
+    if d["nightfall"]:
+        for nf in d["nightfall"]:
+            mods = f" — {', '.join(nf['modifiers'][:6])}" if nf["modifiers"] else ""
+            lines.append(f"• {nf['name']}{mods}")
+    else:
+        lines.append(missing)
+    if d["raid_challenges"]:
+        lines.append("**Raid Challenges**")
+        lines.append(" | ".join(f"{c}" for chs in d["raid_challenges"].values() for c in chs))
     lines.append(f"-# Resets {_ts(d['resets'])}" + _stale_note(result))
     return "\n".join(lines)
 
