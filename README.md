@@ -4,6 +4,13 @@ Just talk to it: start a message with "claude" (`claude what's a good pizza topp
 
 The address check is capped at `DAILY_CHECK_CAP` per day (default 500) and won't trigger more than once every `CHECK_COOLDOWN` seconds per channel (default 10).
 
+## Destiny 2 (optional)
+Set `BUNGIE_API_KEY` (free from https://www.bungie.net/en/Application, OAuth type "Not applicable") and:
+- Ask naturally: "claude what's the featured raid this week", "claude where's xur", "claude stats for Name#1234", "claude god roll for Fatebringer". Claude looks it up from Bungie.
+- `/d2 weekly` shows this week's raids, dungeons and Nightfall. `/d2 xur` shows Xûr's location and stock.
+
+Results are cached until reset, and if Bungie's API errors, the bot shows the last good data with its date.
+
 ## 1. Create the Discord bot
 1. Go to https://discord.com/developers/applications → **New Application**.
 2. **Bot** tab → **Reset Token** → copy the token.

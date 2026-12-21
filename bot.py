@@ -7,8 +7,10 @@ Claude Discord bot
 - /reset clears that channel's memory
 """
 
+import asyncio
 import base64
 import io
+import json
 import os
 import random
 import re
@@ -23,6 +25,9 @@ from discord import app_commands
 from discord.ext import commands
 from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
+
+load_dotenv()  # before importing destiny, which reads BUNGIE_API_KEY
+import destiny  # noqa: E402
 
 load_dotenv()
 
@@ -40,6 +45,7 @@ MODELS = {
 }
 OPUS_DAILY_CAP = int(os.getenv("OPUS_DAILY_CAP", "50"))  # Opus asks per day (UTC), whole server
 OPUS_MAX_TOKENS = int(os.getenv("OPUS_MAX_TOKENS", "4096"))  # Opus gets room for longer answers
+MAX_TOOL_ROUNDS = 3  # Bungie lookups Claude can chain for one answer
 
 # --- /usage: estimated cost, USD per million tokens (input, output). Update if prices change. ---
 PRICES = {
@@ -295,7 +301,7 @@ async def find_images(channel, msg: discord.Message | None) -> list[dict]:
 
 async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
                      images: list[dict] | None = None, model: str | None = None,
-                     max_tokens: int | None = None) -> str:
+                     max_tokens: int | None = None, use_tools: bool = True) -> str:
     msgs = history[channel_id]
     images = images or []
     note = f" [shared {len(images)} image(s)]" if images else ""
@@ -312,15 +318,42 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
     while convo and convo[0]["role"] != "user":
         convo.pop(0)
 
-    try:
-        resp = await claude.messages.create(
-            model=model or MODEL,
-            max_tokens=max_tokens or MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            messages=convo,
+    model = model or MODEL
+    extra = {}
+    system = SYSTEM_PROMPT
+    if use_tools and destiny.enabled():
+        extra["tools"] = destiny.TOOLS
+        system += (
+            f"\n\nToday is {datetime.now(timezone.utc):%A %B %d, %Y} (UTC). You have tools for live Destiny 2 "
+            "data from Bungie. For anything current (this week's rotations, Xûr, a player's stats, a "
+            "weapon's perks) use them instead of guessing; your own knowledge of the game may be out of date."
         )
-        record_usage(model or MODEL, resp)
-        answer ="".join(b.text for b in resp.content if b.type == "text").strip()
+
+    try:
+        for _ in range(MAX_TOOL_ROUNDS + 1):
+            resp = await claude.messages.create(
+                model=model,
+                max_tokens=max_tokens or MAX_TOKENS,
+                system=system,
+                messages=convo,
+                **extra,
+            )
+            record_usage(model, resp)
+            if resp.stop_reason != "tool_use":
+                break
+            # Claude asked for Bungie data: fetch it and hand it back
+            calls = [b for b in resp.content if b.type == "tool_use"]
+            results = await asyncio.gather(*(destiny.run_tool(c.name, c.input or {}) for c in calls))
+            convo = convo + [
+                {"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in resp.content]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": c.id, "content": json.dumps(r, default=str)[:12000]}
+                    for c, r in zip(calls, results)
+                ]},
+            ]
+            if _ == MAX_TOOL_ROUNDS - 1:
+                extra["tool_choice"] = {"type": "none"}  # last round: answer with what it has
+        answer = "".join(b.text for b in resp.content if b.type == "text").strip()
     except Exception as e:  # keep the bot alive on API errors
         return f"⚠️ Claude error: {e}"
 
@@ -461,7 +494,7 @@ async def maybe_roast_pancake(message: discord.Message) -> None:
         "(Pancake Bot just posted that. Nobody asked you anything. Tell Pancake to shut up in one "
         "short, vicious line and call it a pancake slur.)"
     )
-    answer = await ask_claude(message.channel.id, "Pancake Bot", prompt)
+    answer = await ask_claude(message.channel.id, "Pancake Bot", prompt, use_tools=False)
     if answer and not answer.startswith("⚠️"):  # don't post API errors unprompted
         await message.reply(split_message(answer)[0])
 
@@ -589,6 +622,38 @@ async def bullyPancake(ctx):
 @bot.hybrid_command(name="usage", description="Estimated API usage and cost today")
 async def usage_cmd(ctx):
     await ctx.send(usage_report())
+
+
+d2 = app_commands.Group(name="d2", description="Destiny 2 info straight from Bungie")
+
+
+async def _d2_reply(interaction: discord.Interaction, fetch, fmt):
+    if not destiny.enabled():
+        await interaction.response.send_message("Destiny commands need a BUNGIE_API_KEY config var.")
+        return
+    await interaction.response.defer()
+    try:
+        text = fmt(await fetch())
+    except destiny.BungieError as e:
+        text = f"Couldn't reach Bungie right now ({e}). Try again in a bit."
+    except Exception as e:
+        print(f"/d2 failed: {e!r}")
+        text = "Something went wrong talking to Bungie."
+    for chunk in split_message(text):
+        await interaction.followup.send(chunk)
+
+
+@d2.command(name="xur", description="Where Xûr is and what he's selling")
+async def d2_xur(interaction: discord.Interaction):
+    await _d2_reply(interaction, destiny.xur, destiny.format_xur)
+
+
+@d2.command(name="weekly", description="This week's featured raids, dungeons and Nightfall")
+async def d2_weekly(interaction: discord.Interaction):
+    await _d2_reply(interaction, destiny.weekly, destiny.format_weekly)
+
+
+tree.add_command(d2)
 
 
 @tree.command(name="reset", description="Clear Claude's memory for this channel")
