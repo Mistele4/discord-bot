@@ -49,6 +49,26 @@ OPUS_DAILY_CAP = int(os.getenv("OPUS_DAILY_CAP", "50"))  # Opus asks per day (UT
 OPUS_MAX_TOKENS = int(os.getenv("OPUS_MAX_TOKENS", "4096"))  # Opus gets room for longer answers
 MAX_TOOL_ROUNDS = 3  # Bungie lookups Claude can chain for one answer
 
+# --- Web search: only when someone explicitly asks for it ---
+SEARCH_REQUEST = re.compile(
+    r"\b(?:search|google|googling|bing|look\s+(?:it|that|this|them)?\s*up|lookup|look\s+online|"
+    r"check\s+online|find\s+online|online\s+search|internet|on\s+the\s+web|web\s*search)\b",
+    re.IGNORECASE,
+)
+SEARCHES_PER_REPLY = int(os.getenv("SEARCHES_PER_REPLY", "5"))
+SEARCH_DAILY_CAP = int(os.getenv("SEARCH_DAILY_CAP", "100"))  # replies that may search, per day (UTC)
+search_count = {"day": None, "n": 0}
+
+
+def _search_allowed() -> bool:
+    today = datetime.now(timezone.utc).date()
+    if search_count["day"] != today:
+        search_count.update(day=today, n=0)
+    if search_count["n"] >= SEARCH_DAILY_CAP:
+        return False
+    search_count["n"] += 1
+    return True
+
 # --- /usage: estimated cost, USD per million tokens (input, output). Update if prices change. ---
 PRICES = {
     "haiku": (float(os.getenv("HAIKU_PRICE_IN", "0.10")), float(os.getenv("HAIKU_PRICE_OUT", "0.50"))),
@@ -194,8 +214,9 @@ def usage_report() -> str:
                      + (f"${c:.3f}" if c is not None else "price unknown"))
     checks_left = DAILY_CHECK_CAP - (check_count["n"] if check_count["day"] == today else 0)
     opus_left = OPUS_DAILY_CAP - (opus_count["n"] if opus_count["day"] == today else 0)
+    searches_left = SEARCH_DAILY_CAP - (search_count["n"] if search_count["day"] == today else 0)
     lines.append(f"Opus asks left today: {opus_left}/{OPUS_DAILY_CAP} · Address checks left: "
-                 f"{checks_left}/{DAILY_CHECK_CAP}")
+                 f"{checks_left}/{DAILY_CHECK_CAP} · Web-search replies left: {searches_left}/{SEARCH_DAILY_CAP}")
     lines.append(f"Since bot restart (<t:{int(STARTED_AT.timestamp())}:R>): est. ${total(usage['total']):.3f}")
     lines.append("-# Estimates from token counts. Real balance: platform.claude.com → Billing")
     return "\n".join(lines)
@@ -336,10 +357,18 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
         )
     if use_tools and channel is not None:
         tools.append(GUIDE_TOOL)
+    if use_tools and SEARCH_REQUEST.search(prompt) and _search_allowed():
+        tools.append({"type": "web_search_20250305", "name": "web_search", "max_uses": SEARCHES_PER_REPLY})
+        system += (
+            "\n\nThe person asked you to search the internet, so use web search to answer, and don't rely on "
+            "memory alone. Keep the answer short and casual like always, then add the 1-3 links you actually "
+            "used on their own lines wrapped in <> (like <https://example.com>) so Discord doesn't make big previews."
+        )
     if tools:
         extra["tools"] = tools
 
     try:
+        text_so_far = []  # text from paused turns (long web searches can pause and resume)
         for _ in range(MAX_TOOL_ROUNDS + 1):
             resp = await claude.messages.create(
                 model=model,
@@ -349,8 +378,14 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
                 **extra,
             )
             record_usage(model, resp)
+            if resp.stop_reason == "pause_turn":  # web search still going: let it continue
+                text_so_far += [b.text for b in resp.content if b.type == "text"]
+                convo = convo + [{"role": "assistant",
+                                  "content": [b.model_dump(exclude_none=True) for b in resp.content]}]
+                continue
             if resp.stop_reason != "tool_use":
                 break
+            text_so_far = []
             # Claude asked for Bungie data: fetch it and hand it back
             calls = [b for b in resp.content if b.type == "tool_use"]
             results = await asyncio.gather(*(run_tool(c.name, c.input or {}, channel) for c in calls))
@@ -363,7 +398,7 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
             ]
             if _ == MAX_TOOL_ROUNDS - 1:
                 extra["tool_choice"] = {"type": "none"}  # last round: answer with what it has
-        answer = "".join(b.text for b in resp.content if b.type == "text").strip()
+        answer = "".join(text_so_far + [b.text for b in resp.content if b.type == "text"]).strip()
     except Exception as e:  # keep the bot alive on API errors
         return f"⚠️ Claude error: {e}"
 

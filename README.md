@@ -11,6 +11,9 @@ Set `BUNGIE_API_KEY` (free from https://www.bungie.net/en/Application, OAuth typ
 
 Results are cached until reset, and if Bungie's API errors, the bot shows the last good data with its date.
 
+## Web search
+Ask it to search ("claude google the new patch notes", "look it up", "check online if servers are down", "internet search ...") and it searches the web for that reply and links its sources. Normal messages never search. Limited to `SEARCH_DAILY_CAP` searching replies per day (default 100), up to `SEARCHES_PER_REPLY` searches each (default 5). Web search must be allowed for your organization in the Claude Console.
+
 ## PDF guides
 `/guide <activity>` (or `c!guide`, or "claude make a guide for Duality") researches the activity on the web and posts a PDF how-to. Only main content: raids, dungeons, exotic missions, campaign missions and questlines. Sonnet by default, Opus optional (doesn't count toward the Opus cap). If a guide for the same thing was posted in the channel in the last 30 days, the bot links that one instead; use `refresh` to make a new one. Web search must be allowed for your organization in the Claude Console.
 
