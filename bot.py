@@ -32,6 +32,15 @@ MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1024"))
 HISTORY_TURNS = int(os.getenv("HISTORY_TURNS", "10"))  # messages kept per channel
 
+# --- Model choice for /ask and c!ask (only for that one question; never carries over) ---
+MODELS = {
+    "haiku": os.getenv("HAIKU_MODEL", "claude-haiku-5-5"),
+    "sonnet": os.getenv("SONNET_MODEL", "claude-sonnet-5-5"),
+    "opus": os.getenv("OPUS_MODEL", "claude-opus-5-5"),
+}
+OPUS_DAILY_CAP = int(os.getenv("OPUS_DAILY_CAP", "50"))  # Opus asks per day (UTC), whole server
+OPUS_MAX_TOKENS = int(os.getenv("OPUS_MAX_TOKENS", "4096"))  # Opus gets room for longer answers
+
 # --- Auto-reply (no c! or /ask needed) ---
 # Names people use for the bot in chat, comma-separated
 TRIGGER_NAMES = [n.strip().lower() for n in os.getenv("TRIGGER_NAMES", "claude").split(",") if n.strip()]
@@ -207,7 +216,8 @@ async def find_images(channel, msg: discord.Message | None) -> list[dict]:
 
 
 async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
-                     images: list[dict] | None = None) -> str:
+                     images: list[dict] | None = None, model: str | None = None,
+                     max_tokens: int | None = None) -> str:
     msgs = history[channel_id]
     images = images or []
     note = f" [shared {len(images)} image(s)]" if images else ""
@@ -226,8 +236,8 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
 
     try:
         resp = await claude.messages.create(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
+            model=model or MODEL,
+            max_tokens=max_tokens or MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=convo,
         )
@@ -427,19 +437,62 @@ async def on_message(message: discord.Message):
         await message.channel.send(chunk)
 
 
-@bot.hybrid_command(name="ask", description="Ask Claude a question")
-@app_commands.describe(question="What do you want to ask?")
-async def ask(ctx, *, question:str):
-    await ctx.defer()
+opus_count = {"day": None, "n": 0}
 
-    # For c!ask, ctx.message is the real message (may have images attached).
-    # For /ask there's no message, so look at the latest channel messages instead.
-    own = ctx.message if ctx.interaction is None else None
-    chat = await recent_chat(ctx.channel, own, CHAT_CONTEXT)
-    images = await find_images(ctx.channel, own)
-    answer = await ask_claude(ctx.channel.id, ctx.author.display_name, emoji_names(question), chat, images)
-    chunks = split_message(answer)
-    await ctx.send(chunks[0])
+
+def pick_model(choice: str | None) -> tuple[str, int, str]:
+    """-> (model id, max tokens, note to show). No choice = the normal default."""
+    if not choice:
+        return MODEL, MAX_TOKENS, ""
+    choice = choice.lower()
+    if choice == "opus":
+        today = datetime.now(timezone.utc).date()
+        if opus_count["day"] != today:
+            opus_count.update(day=today, n=0)
+        if opus_count["n"] >= OPUS_DAILY_CAP:
+            return MODELS["sonnet"], MAX_TOKENS, f"-# Opus limit ({OPUS_DAILY_CAP}/day) reached, answered with Sonnet\n"
+        opus_count["n"] += 1
+        return MODELS["opus"], OPUS_MAX_TOKENS, ""
+    return MODELS[choice], MAX_TOKENS, ""
+
+
+async def answer_question(channel, author, question: str, own_msg, model_choice: str | None):
+    """Shared by /ask and c!ask. own_msg is the c!ask message (None for /ask)."""
+    model, max_tokens, note = pick_model(model_choice)
+    chat = await recent_chat(channel, own_msg, CHAT_CONTEXT)
+    images = await find_images(channel, own_msg)
+    answer = await ask_claude(channel.id, author.display_name, emoji_names(question), chat,
+                              images, model=model, max_tokens=max_tokens)
+    return split_message(note + answer)
+
+
+@tree.command(name="ask", description="Ask Claude a question")
+@app_commands.describe(question="What do you want to ask?",
+                       model="Smarter model for this question only (default: normal model)")
+@app_commands.choices(model=[
+    app_commands.Choice(name="Haiku (fast, cheapest)", value="haiku"),
+    app_commands.Choice(name="Sonnet (smarter)", value="sonnet"),
+    app_commands.Choice(name="Opus (smartest, longer answers)", value="opus"),
+])
+async def ask_slash(interaction: discord.Interaction, question: str,
+                    model: app_commands.Choice[str] | None = None):
+    await interaction.response.defer()
+    chunks = await answer_question(interaction.channel, interaction.user, question, None,
+                                   model.value if model else None)
+    for chunk in chunks:
+        await interaction.followup.send(chunk)
+
+
+@bot.command(name="ask")
+async def ask_prefix(ctx, *, question: str):
+    """c!ask <question>, or c!ask opus|sonnet|haiku <question>"""
+    first, _, rest = question.partition(" ")
+    choice = first.lower() if first.lower() in MODELS and rest.strip() else None
+    if choice:
+        question = rest.strip()
+    async with ctx.typing():
+        chunks = await answer_question(ctx.channel, ctx.author, question, ctx.message, choice)
+    await ctx.reply(chunks[0])
     for chunk in chunks[1:]:
         await ctx.send(chunk)
 
