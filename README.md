@@ -1,6 +1,8 @@
 # Claude Discord Bot
 
-Mention the bot (`@Claude what's a good pizza topping?`) or use `/ask`. `/reset` clears its memory for a channel.
+Just talk to it: start a message with "claude" (`claude what's a good pizza topping?`), @mention it, or reply to one of its messages. Other messages get a quick check with a cheap model (Haiku) to see if they're meant for the bot; if it isn't sure, it stays quiet. `c!ask` / `/ask` always get an answer. `/reset` clears its memory for a channel.
+
+The address check is capped at `DAILY_CHECK_CAP` per day (default 500) and won't trigger more than once every `CHECK_COOLDOWN` seconds per channel (default 10).
 
 ## 1. Create the Discord bot
 1. Go to https://discord.com/developers/applications → **New Application**.
