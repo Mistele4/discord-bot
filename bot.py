@@ -7,13 +7,17 @@ Claude Discord bot
 - /reset clears that channel's memory
 """
 
+import base64
+import io
 import os
 import re
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+import aiohttp
 import discord
+from PIL import Image
 from discord import app_commands
 from discord.ext import commands
 from anthropic import AsyncAnthropic
@@ -35,6 +39,14 @@ CHECK_CONTEXT = int(os.getenv("CHECK_CONTEXT", "8"))  # recent messages the chec
 DAILY_CHECK_CAP = int(os.getenv("DAILY_CHECK_CAP", "500"))  # max checks per day (UTC)
 CHECK_COOLDOWN = float(os.getenv("CHECK_COOLDOWN", "10"))  # seconds between check-based replies per channel
 CHAT_CONTEXT = int(os.getenv("CHAT_CONTEXT", "20"))  # recent messages included with a reply
+
+# --- Images ---
+MAX_IMAGES = int(os.getenv("MAX_IMAGES", "4"))  # images sent with one question
+IMAGE_LOOKBACK = int(os.getenv("IMAGE_LOOKBACK", "10"))  # messages to look back for an image
+IMAGE_MAX_AGE_MIN = int(os.getenv("IMAGE_MAX_AGE_MIN", "10"))  # ...but only this many minutes old
+IMAGE_LONG_EDGE = 1568  # Claude scales larger images down anyway; shrinking first saves upload size
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
@@ -68,10 +80,127 @@ def split_message(text: str, limit: int = 2000) -> list[str]:
     return chunks or ["(no response)"]
 
 
-async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "") -> str:
+# ---------- Turning Discord messages into something Claude can read ----------
+
+CUSTOM_EMOJI = re.compile(r"<a?:(\w+):\d+>")
+
+
+def emoji_names(text: str) -> str:
+    """<:salt:12345> -> :salt:"""
+    return CUSTOM_EMOJI.sub(r":\1:", text)
+
+
+def media_notes(msg: discord.Message) -> str:
+    """Short text notes for things in a message that aren't plain text."""
+    notes = []
+    for a in msg.attachments:
+        ctype = (a.content_type or "").split(";")[0]
+        if ctype in IMAGE_TYPES:
+            notes.append("[image]")
+        elif ctype.startswith("video/"):
+            notes.append("[video attached - you can't watch videos]")
+        else:
+            notes.append(f"[file: {a.filename}]")
+    for s in msg.stickers:
+        notes.append(f"[sticker: {s.name}]")
+    for e in msg.embeds:
+        if e.type in ("gifv", "image"):
+            notes.append("[gif]" if e.type == "gifv" else "[image]")
+        elif e.type == "video":
+            notes.append("[video link - you can't watch videos]")
+    return " ".join(notes)
+
+
+def render_text(msg: discord.Message) -> str:
+    text = emoji_names(msg.clean_content)
+    notes = media_notes(msg)
+    return f"{text} {notes}".strip() if notes else text
+
+
+def _image_sources(msg: discord.Message) -> list:
+    """Attachments, stickers and embedded images/gifs that Claude could look at."""
+    sources = []
+    for a in msg.attachments:
+        if (a.content_type or "").split(";")[0] in IMAGE_TYPES and a.size <= MAX_DOWNLOAD_BYTES:
+            sources.append(a)
+    for s in msg.stickers:
+        if s.format in (discord.StickerFormatType.png, discord.StickerFormatType.apng,
+                        discord.StickerFormatType.gif):
+            sources.append(s.url)
+    for e in msg.embeds:
+        if e.type in ("gifv", "image"):
+            url = (e.thumbnail and e.thumbnail.proxy_url) or (e.image and e.image.proxy_url)
+            if url:
+                sources.append(url)
+    return sources
+
+
+def _to_image_block(data: bytes) -> dict | None:
+    """Shrink, flatten GIFs to their first frame, and wrap as an API image block."""
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.seek(0)
+        img = img.convert("RGB")
+        img.thumbnail((IMAGE_LONG_EDGE, IMAGE_LONG_EDGE))
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=85)
+    except Exception as e:
+        print(f"Couldn't read image: {e}")
+        return None
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg",
+                   "data": base64.b64encode(out.getvalue()).decode()},
+    }
+
+
+async def collect_images(msg: discord.Message) -> list[dict]:
+    blocks = []
+    async with aiohttp.ClientSession() as session:
+        for src in _image_sources(msg)[:MAX_IMAGES]:
+            try:
+                if isinstance(src, discord.Attachment):
+                    data = await src.read()
+                else:
+                    async with session.get(src) as r:
+                        if r.status != 200:
+                            continue
+                        data = await r.content.read(MAX_DOWNLOAD_BYTES)
+            except Exception as e:
+                print(f"Couldn't download image: {e}")
+                continue
+            block = _to_image_block(data)
+            if block:
+                blocks.append(block)
+    return blocks
+
+
+async def find_images(channel, msg: discord.Message | None) -> list[dict]:
+    """Images on this message; if none, the newest recent message that has some."""
+    if msg is not None:
+        blocks = await collect_images(msg)
+        if blocks:
+            return blocks
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=IMAGE_MAX_AGE_MIN)
+    async for old in channel.history(limit=IMAGE_LOOKBACK, before=msg):
+        if old.created_at < cutoff:
+            break
+        if _image_sources(old):
+            return await collect_images(old)
+    return []
+
+
+async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
+                     images: list[dict] | None = None) -> str:
     msgs = history[channel_id]
-    user_turn = {"role": "user", "content": f"{author}: {prompt}"}
-    second_turn = {"role": "user", "content": f"Recent channel chat: \n{chat}\n\n{author}: {prompt}"}
+    images = images or []
+    note = f" [shared {len(images)} image(s)]" if images else ""
+    # Memory keeps only a note about images, so old screenshots aren't re-sent (and re-paid for)
+    user_turn = {"role": "user", "content": f"{author}: {prompt}{note}"}
+    text = f"Recent channel chat: \n{chat}\n\n{author}: {prompt}"
+    if images:
+        text += "\n\n(The image(s) above were shared in the chat just now.)"
+    second_turn = {"role": "user", "content": images + [{"type": "text", "text": text}]}
 
     # Only save to memory once Claude answers; the API needs the
     # conversation to start with a user turn
@@ -128,7 +257,7 @@ async def recent_chat(channel, before, limit: int) -> str:
     lines = []
     async for msg in channel.history(limit=limit, before=before):
         name = "YOU (the bot)" if msg.author.id == bot.user.id else msg.author.display_name
-        lines.insert(0, f"{name}: {msg.clean_content}")
+        lines.insert(0, f"{name}: {render_text(msg)}")
     return "\n".join(lines)
 
 
@@ -157,7 +286,7 @@ async def looks_addressed(message: discord.Message) -> bool:
     )
     user = (
         f"Recent chat:\n{context or '(none)'}\n\n"
-        f"NEWEST message — {message.author.display_name}: {message.clean_content}"
+        f"NEWEST message — {message.author.display_name}: {render_text(message)}"
     )
     try:
         resp = await claude.messages.create(
@@ -211,21 +340,28 @@ async def on_message(message: discord.Message):
         await bot.invoke(ctx)
         return
 
-    if not message.content.strip() or not await should_respond(message):
-        return
+    if message.content.strip():
+        if not await should_respond(message):
+            return
+    else:
+        # No text (just a screenshot, sticker, etc.): only answer if it's a reply to the bot.
+        # These never go through the address check.
+        if not await is_reply_to_bot(message):
+            return
 
-    prompt = (
-        message.content.replace(f"<@{bot.user.id}>", "")
-        .replace(f"<@!{bot.user.id}>", "")
-        .strip()
-    )
+    prompt = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "")
+    prompt = emoji_names(prompt).strip()
+    notes = media_notes(message)
+    if notes:
+        prompt = f"{prompt} {notes}".strip()
     if not prompt:
         await message.reply("Hi! Ask me something 🙂")
         return
 
     async with message.channel.typing():
         chat = await recent_chat(message.channel, message, CHAT_CONTEXT)
-        answer = await ask_claude(message.channel.id, message.author.display_name, prompt, chat)
+        images = await find_images(message.channel, message)
+        answer = await ask_claude(message.channel.id, message.author.display_name, prompt, chat, images)
 
     chunks = split_message(answer)
     await message.reply(chunks[0])
@@ -238,11 +374,12 @@ async def on_message(message: discord.Message):
 async def ask(ctx, *, question:str):
     await ctx.defer()
 
-    msgs = []
-    async for msg in ctx.channel.history(limit=20):
-        msgs.insert(0, f"{msg.author.display_name}: {msg.content}")
-    chat = '\n'.join(msgs)
-    answer = await ask_claude(ctx.channel.id, ctx.author.display_name, question, chat)
+    # For c!ask, ctx.message is the real message (may have images attached).
+    # For /ask there's no message, so look at the latest channel messages instead.
+    own = ctx.message if ctx.interaction is None else None
+    chat = await recent_chat(ctx.channel, own, CHAT_CONTEXT)
+    images = await find_images(ctx.channel, own)
+    answer = await ask_claude(ctx.channel.id, ctx.author.display_name, emoji_names(question), chat, images)
     chunks = split_message(answer)
     await ctx.send(chunks[0])
     for chunk in chunks[1:]:
