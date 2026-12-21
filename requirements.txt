@@ -2,3 +2,5 @@ discord.py>=2.3
 anthropic>=0.40
 python-dotenv>=1.0
 pillow>=10.0
+fpdf2>=2.8
+markdown>=3.5

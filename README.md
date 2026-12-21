@@ -11,6 +11,9 @@ Set `BUNGIE_API_KEY` (free from https://www.bungie.net/en/Application, OAuth typ
 
 Results are cached until reset, and if Bungie's API errors, the bot shows the last good data with its date.
 
+## PDF guides
+`/guide <activity>` (or `c!guide`, or "claude make a guide for Duality") researches the activity on the web and posts a PDF how-to. Only main content: raids, dungeons, exotic missions, campaign missions and questlines. Sonnet by default, Opus optional (doesn't count toward the Opus cap). If a guide for the same thing was posted in the channel in the last 30 days, the bot links that one instead; use `refresh` to make a new one. Web search must be allowed for your organization in the Claude Console.
+
 ## 1. Create the Discord bot
 1. Go to https://discord.com/developers/applications → **New Application**.
 2. **Bot** tab → **Reset Token** → copy the token.
