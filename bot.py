@@ -28,6 +28,7 @@ from dotenv import load_dotenv
 
 load_dotenv()  # before importing destiny, which reads BUNGIE_API_KEY
 import destiny  # noqa: E402
+import guides  # noqa: E402
 
 load_dotenv()
 
@@ -53,6 +54,7 @@ PRICES = {
     "sonnet": (float(os.getenv("SONNET_PRICE_IN", "2")), float(os.getenv("SONNET_PRICE_OUT", "10"))),
     "opus": (float(os.getenv("OPUS_PRICE_IN", "4")), float(os.getenv("OPUS_PRICE_OUT", "20"))),
 }
+WEB_SEARCH_PRICE = float(os.getenv("WEB_SEARCH_PRICE", "0.01"))  # $10 per 1,000 searches
 
 # --- Auto-reply (no c! or /ask needed) ---
 # Names people use for the bot in chat, comma-separated
@@ -124,7 +126,7 @@ STARTED_AT = datetime.now(timezone.utc)
 
 
 def _new_bucket():
-    return defaultdict(lambda: {"calls": 0, "checks": 0, "in": 0, "out": 0})
+    return defaultdict(lambda: {"calls": 0, "checks": 0, "in": 0, "out": 0, "searches": 0})
 
 
 usage = {"day": STARTED_AT.date(), "today": _new_bucket(), "total": _new_bucket()}
@@ -152,13 +154,14 @@ def record_usage(model: str, resp, check: bool = False) -> None:
         row["checks" if check else "calls"] += 1
         row["in"] += tokens_in
         row["out"] += u.output_tokens or 0
+        row["searches"] += getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
 
 
 def cost_of(fam: str, row: dict) -> float | None:
     if fam not in PRICES:
         return None
     p_in, p_out = PRICES[fam]
-    return row["in"] / 1e6 * p_in + row["out"] / 1e6 * p_out
+    return row["in"] / 1e6 * p_in + row["out"] / 1e6 * p_out + row.get("searches", 0) * WEB_SEARCH_PRICE
 
 
 def usage_report() -> str:
@@ -177,7 +180,8 @@ def usage_report() -> str:
         lines.append("Nothing yet today.")
     for fam, r in sorted(usage["today"].items()):
         c = cost_of(fam, r)
-        what = [f"{r['calls']} repl{'y' if r['calls'] == 1 else 'ies'}"] + ([f"{r['checks']} address check{'' if r['checks'] == 1 else 's'}"] if r["checks"] else [])
+        what = ([f"{r['searches']} web searches"] if r.get("searches") else [])
+        what = [f"{r['calls']} repl{'y' if r['calls'] == 1 else 'ies'}"] + ([f"{r['checks']} address check{'' if r['checks'] == 1 else 's'}"] if r["checks"] else []) + what
         lines.append(f"• **{fam.title()}**: {', '.join(what)} · {k(r['in'])} in / {k(r['out'])} out · "
                      + (f"${c:.3f}" if c is not None else "price unknown"))
     checks_left = DAILY_CHECK_CAP - (check_count["n"] if check_count["day"] == today else 0)
@@ -301,7 +305,7 @@ async def find_images(channel, msg: discord.Message | None) -> list[dict]:
 
 async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
                      images: list[dict] | None = None, model: str | None = None,
-                     max_tokens: int | None = None, use_tools: bool = True) -> str:
+                     max_tokens: int | None = None, use_tools: bool = True, channel=None) -> str:
     msgs = history[channel_id]
     images = images or []
     note = f" [shared {len(images)} image(s)]" if images else ""
@@ -321,13 +325,18 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
     model = model or MODEL
     extra = {}
     system = SYSTEM_PROMPT
+    tools = []
     if use_tools and destiny.enabled():
-        extra["tools"] = destiny.TOOLS
+        tools += destiny.TOOLS
         system += (
             f"\n\nToday is {datetime.now(timezone.utc):%A %B %d, %Y} (UTC). You have tools for live Destiny 2 "
             "data from Bungie. For anything current (this week's rotations, Xûr, a player's stats, a "
             "weapon's perks) use them instead of guessing; your own knowledge of the game may be out of date."
         )
+    if use_tools and channel is not None:
+        tools.append(GUIDE_TOOL)
+    if tools:
+        extra["tools"] = tools
 
     try:
         for _ in range(MAX_TOOL_ROUNDS + 1):
@@ -343,7 +352,7 @@ async def ask_claude(channel_id: int, author: str, prompt: str, chat: str = "",
                 break
             # Claude asked for Bungie data: fetch it and hand it back
             calls = [b for b in resp.content if b.type == "tool_use"]
-            results = await asyncio.gather(*(destiny.run_tool(c.name, c.input or {}) for c in calls))
+            results = await asyncio.gather(*(run_tool(c.name, c.input or {}, channel) for c in calls))
             convo = convo + [
                 {"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in resp.content]},
                 {"role": "user", "content": [
@@ -499,6 +508,93 @@ async def maybe_roast_pancake(message: discord.Message) -> None:
         await message.reply(split_message(answer)[0])
 
 
+# ---------- PDF how-to guides ----------
+
+GUIDE_MODELS = {"sonnet": ("sonnet", "Sonnet"), "opus": ("opus", "Opus")}  # no Opus cap for guides
+GUIDE_REUSE_DAYS = int(os.getenv("GUIDE_REUSE_DAYS", "30"))
+_guide_slots = asyncio.Semaphore(2)  # at most 2 guides being written at once
+_guides_in_progress: set[str] = set()
+
+GUIDE_TOOL = {
+    "name": "make_guide",
+    "description": "Research and post a PDF how-to guide in the channel for Destiny 2 MAIN CONTENT only: "
+                   "a raid, dungeon, exotic mission, campaign mission, or questline. Not for farming, builds, "
+                   "god rolls or PvP. Use when someone asks for a guide/walkthrough/how-to for one of those. "
+                   "It takes a minute or two and posts on its own; just tell them it's on the way.",
+    "input_schema": {"type": "object", "properties": {
+        "activity": {"type": "string", "description": "The activity, e.g. 'Duality dungeon'"},
+        "model": {"type": "string", "enum": ["sonnet", "opus"],
+                  "description": "opus only if they asked for the best/most detailed guide"}},
+        "required": ["activity"]},
+}
+
+
+async def run_tool(name: str, args: dict, channel) -> dict:
+    if name == "make_guide":
+        if channel is None:
+            return {"error": "Guides can't be made here."}
+        asyncio.create_task(make_guide(channel.send, channel, args.get("activity", ""),
+                                       args.get("model")))
+        return {"status": "started", "note": "The guide will be posted in the channel in a minute or two."}
+    return await destiny.run_tool(name, args)
+
+
+async def find_existing_guide(channel, activity: str):
+    want = guides.slug(activity)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=GUIDE_REUSE_DAYS)
+    async for m in channel.history(limit=300, after=cutoff, oldest_first=False):
+        if m.author.id != bot.user.id:
+            continue
+        for a in m.attachments:
+            if a.filename.endswith("-guide.pdf"):
+                have = a.filename[: -len("-guide.pdf")]
+                if want and (want in have or have in want):
+                    return m
+    return None
+
+
+async def make_guide(send, channel, activity: str, model_choice: str | None, refresh: bool = False):
+    """Research, write and post a guide. `send` posts a message (channel.send, followup.send, ...)."""
+    activity = activity.strip()[:100]
+    if not activity:
+        await send("What should the guide be for?")
+        return
+    if not refresh:
+        try:
+            existing = await find_existing_guide(channel, activity)
+        except discord.HTTPException:
+            existing = None
+        if existing:
+            await send(f"Already made one of those: {existing.jump_url}\n"
+                       "-# Use `/guide` with refresh on to make a new one.")
+            return
+    key = guides.slug(activity)
+    if key in _guides_in_progress:
+        await send("Already working on that one, hang tight.")
+        return
+
+    fam, label = GUIDE_MODELS.get((model_choice or "sonnet").lower(), GUIDE_MODELS["sonnet"])
+    _guides_in_progress.add(key)
+    try:
+        await send(f"📝 Researching **{activity}** with {label}... this takes a minute or two.")
+        async with _guide_slots, channel.typing():
+            ok, text = await guides.write_guide(claude, activity, MODELS[fam], record_usage)
+            if not ok:
+                await send(f"Can't do that one: {text}\n-# Guides are for raids, dungeons, exotic missions, "
+                           "campaign missions and questlines.")
+                return
+            pdf = await asyncio.to_thread(guides.render_pdf, text, label)
+        title = text.splitlines()[0].lstrip("# ").strip()
+        await send(f"**{title}** guide 📄",
+                   file=discord.File(io.BytesIO(pdf), filename=f"{guides.slug(title)}-guide.pdf"))
+    except Exception as e:
+        print(f"Guide failed for {activity!r}: {e!r}")
+        hint = " (web search may need to be enabled in the Claude Console)" if "web_search" in str(e) else ""
+        await send(f"⚠️ Couldn't make that guide: {str(e)[:300]}{hint}")
+    finally:
+        _guides_in_progress.discard(key)
+
+
 # ---------- Events ----------
 
 @bot.event
@@ -542,7 +638,8 @@ async def on_message(message: discord.Message):
     async with message.channel.typing():
         chat = await recent_chat(message.channel, message, CHAT_CONTEXT)
         images = await find_images(message.channel, message)
-        answer = await ask_claude(message.channel.id, message.author.display_name, prompt, chat, images)
+        answer = await ask_claude(message.channel.id, message.author.display_name, prompt, chat, images,
+                                  channel=message.channel)
 
     chunks = split_message(answer)
     await message.reply(chunks[0])
@@ -575,7 +672,7 @@ async def answer_question(channel, author, question: str, own_msg, model_choice:
     chat = await recent_chat(channel, own_msg, CHAT_CONTEXT)
     images = await find_images(channel, own_msg)
     answer = await ask_claude(channel.id, author.display_name, emoji_names(question), chat,
-                              images, model=model, max_tokens=max_tokens)
+                              images, model=model, max_tokens=max_tokens, channel=channel)
     return split_message(note + answer)
 
 
@@ -654,6 +751,29 @@ async def d2_weekly(interaction: discord.Interaction):
 
 
 tree.add_command(d2)
+
+
+@tree.command(name="guide", description="PDF how-to for a raid, dungeon, exotic mission, campaign mission or quest")
+@app_commands.describe(activity="e.g. Duality, Vesper's Host, Whisper exotic mission",
+                       model="Opus writes a more thorough guide (default: Sonnet)",
+                       refresh="Make a new guide even if one was posted recently")
+@app_commands.choices(model=[
+    app_commands.Choice(name="Sonnet (default)", value="sonnet"),
+    app_commands.Choice(name="Opus (most thorough)", value="opus"),
+])
+async def guide_slash(interaction: discord.Interaction, activity: str,
+                      model: app_commands.Choice[str] | None = None, refresh: bool = False):
+    await interaction.response.defer()
+    await make_guide(interaction.followup.send, interaction.channel, activity,
+                     model.value if model else None, refresh)
+
+
+@bot.command(name="guide")
+async def guide_prefix(ctx, *, activity: str):
+    """c!guide <activity>, or c!guide opus <activity>"""
+    first, _, rest = activity.partition(" ")
+    choice = first.lower() if first.lower() in GUIDE_MODELS and rest.strip() else None
+    await make_guide(ctx.send, ctx.channel, rest.strip() if choice else activity, choice)
 
 
 @tree.command(name="reset", description="Clear Claude's memory for this channel")
